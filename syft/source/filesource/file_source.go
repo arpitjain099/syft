@@ -207,26 +207,51 @@ func fileAnalysisPath(path string, skipExtractArchive bool) (string, func() erro
 		return analysisPath, cleanupFn, nil
 	}
 
-	// if the given file is an archive (as indicated by magic bytes) then unarchive it and
-	// use the contents as the source. Note: this does NOT recursively unarchive contents, only the given path is
-	// unarchived.
+	// if the given file is an archive then unarchive it and use the contents as the source.
+	// Note: this does NOT recursively unarchive contents, only the given path is unarchived.
+	envelopedUnarchiver, _, err := archives.Identify(context.Background(), path, nil)
+	unarchiver, ok := envelopedUnarchiver.(archives.Extractor)
+	if err != nil || !ok {
+		return analysisPath, cleanupFn, nil
+	}
+
+	// The match above is by name, and archives matches names with strings.Contains, so a
+	// regular file whose name merely contains an archive extension ("sample.tar.gz_hashed.json")
+	// matches too (#4582). Read the contents to throw those out. Contents only ever reject a
+	// name match here, they never create one: a .jar is a zip by content, but it has to stay a
+	// single file for the java cataloger to read it.
+	if !contentsAreArchive(path) {
+		log.Debugf("source path %q matches an archive by name but not by content, analyzing it as a regular file", path)
+		return analysisPath, cleanupFn, nil
+	}
+
+	analysisPath, cleanupFn, err = unarchiveToTmp(path, unarchiver)
+	if err != nil {
+		return "", nil, fmt.Errorf("unable to unarchive source file: %w", err)
+	}
+
+	log.Debugf("source path is an archive")
+
+	return analysisPath, cleanupFn, nil
+}
+
+// contentsAreArchive reports whether the file contents identify it as an archive, ignoring
+// the filename. A file that cannot be read is reported as an archive so that an unreadable
+// path keeps the name-based answer rather than silently changing behavior.
+func contentsAreArchive(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
-		return analysisPath, cleanupFn, nil
+		return true
 	}
 	defer f.Close()
 
-	envelopedUnarchiver, _, err := archives.Identify(context.Background(), path, f)
-	if unarchiver, ok := envelopedUnarchiver.(archives.Extractor); err == nil && ok {
-		analysisPath, cleanupFn, err = unarchiveToTmp(path, unarchiver)
-		if err != nil {
-			return "", nil, fmt.Errorf("unable to unarchive source file: %w", err)
-		}
-
-		log.Debugf("source path is an archive")
+	format, _, err := archives.Identify(context.Background(), "", f)
+	if err != nil {
+		return false
 	}
 
-	return analysisPath, cleanupFn, nil
+	_, ok := format.(archives.Extractor)
+	return ok
 }
 
 func digestOfFileContents(path string) string {

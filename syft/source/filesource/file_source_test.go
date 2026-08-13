@@ -1,6 +1,8 @@
 package filesource
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"io"
 	"os"
 	"os/exec"
@@ -315,6 +317,67 @@ func Test_FileSource_ID(t *testing.T) {
 			s := newSource.(*fileSource)
 			assert.Equalf(t, tt.want, s.ID(), "ID() mismatch")
 			assert.Equalf(t, tt.wantDigest, s.digestForVersion, "digestForVersion mismatch")
+		})
+	}
+}
+
+func Test_fileAnalysisPath(t *testing.T) {
+	tests := []struct {
+		name       string
+		fixture    func(t *testing.T) string
+		unarchived bool
+	}{
+		{
+			// archives matches names with strings.Contains, so this one matched the
+			// ".tar.gz" format by name and then failed to extract. See #4582.
+			name: "name contains an archive extension but contents are not an archive",
+			fixture: func(t *testing.T) string {
+				p := filepath.Join(t.TempDir(), "sample.tar.gz_hashed.json")
+				require.NoError(t, os.WriteFile(p, []byte(`{"hello":"world"}`), 0o600))
+				return p
+			},
+		},
+		{
+			// a jar is a zip underneath, but it has to reach the java cataloger whole
+			name: "jar is left alone",
+			fixture: func(t *testing.T) string {
+				return "../../../test/cli/testdata/image-pkg-coverage/pkgs/java/example-java-app-maven-0.1.0.jar"
+			},
+		},
+		{
+			name: "real gzipped tar is unarchived",
+			fixture: func(t *testing.T) string {
+				p := filepath.Join(t.TempDir(), "contents.tar.gz")
+				f, err := os.Create(p)
+				require.NoError(t, err)
+				defer f.Close()
+				gz := gzip.NewWriter(f)
+				tw := tar.NewWriter(gz)
+				body := []byte("hi")
+				require.NoError(t, tw.WriteHeader(&tar.Header{Name: "file.txt", Mode: 0o600, Size: int64(len(body))}))
+				_, err = tw.Write(body)
+				require.NoError(t, err)
+				require.NoError(t, tw.Close())
+				require.NoError(t, gz.Close())
+				return p
+			},
+			unarchived: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.fixture(t)
+
+			analysisPath, cleanupFn, err := fileAnalysisPath(p, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, cleanupFn()) })
+
+			if tt.unarchived {
+				assert.NotEqual(t, p, analysisPath, "expected the archive to be extracted elsewhere")
+			} else {
+				assert.Equal(t, p, analysisPath, "expected the file to be analyzed where it is")
+			}
 		})
 	}
 }
